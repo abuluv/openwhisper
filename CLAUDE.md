@@ -2,7 +2,7 @@
 
 ## What This Is
 
-macOS menu bar voice-to-text app using local whisper.cpp. Non-sandboxed, SwiftUI, targets macOS 14+.
+macOS menu bar voice-to-text app using local whisper.cpp. Non-sandboxed, SwiftUI, targets macOS 14+. Bundle ID: `com.openwhisper.OpenWhisper`, current version 0.2.0.
 
 ## Build
 
@@ -17,6 +17,14 @@ The Xcode project (`*.xcodeproj`) is gitignored — always regenerate with `xcod
 
 **Always pass `CODE_SIGN_IDENTITY="Apple Development" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=T2ZTUY8F2X`** when building debug builds. These override the ad-hoc signing in `project.yml` so that macOS preserves Microphone and Accessibility permissions across rebuilds. Without them, every rebuild invalidates granted permissions.
 
+## Dependencies (SPM)
+
+Managed in `project.yml` under `packages:`:
+
+- **SwiftWhisper** (`branch: fast`) — whisper.cpp Swift bindings for local transcription
+- **KeyboardShortcuts** (`from: 2.4.0`) — Global hotkey registration and management
+- **Sparkle** (`from: 2.8.1`) — Auto-update framework with EdDSA signing
+
 ## Architecture
 
 `AppState` is the central `@Observable` orchestrator. Everything flows through it:
@@ -25,17 +33,43 @@ The Xcode project (`*.xcodeproj`) is gitignored — always regenerate with `xcod
 Hotkey → AudioRecorder (AVAudioEngine, 16kHz mono Float32)
        → TranscriptionService (SwiftWhisper)
        → PasteService (clipboard + CGEvent Cmd+V)
+       → HistoryStore (UserDefaults persistence)
 ```
 
-Key files:
-- `OpenWhisperApp.swift` — App entry point, owns `AppState` + Sparkle updater, sets up MenuBarExtra
+### Source Files
+
+All source lives under `OpenWhisper/`:
+
+**App lifecycle:**
+- `OpenWhisperApp.swift` — `@main` entry point, owns `AppState` + Sparkle updater, sets up MenuBarExtra
 - `AppState.swift` — Central state: recording, transcription, overlay lifecycle, hotkey registration
-- `Overlay/OverlayState.swift` — Overlay phases: hidden, recording, transcribing, cancelled, accessibilityRequired
-- `Overlay/OverlayController.swift` — NSPanel management for the floating overlay
-- `Views/MenuBarMenuView.swift` — Menu bar dropdown; dynamically reads hotkey from KeyboardShortcuts
-- `Views/ShortcutRecorder.swift` — Custom recorder that captures Escape and other keys the built-in KeyboardShortcuts.Recorder intercepts
+- `AppDelegate.swift` — Window visibility management and dock icon toggling
+- `Permissions.swift` — Microphone + Accessibility permission check/request utilities
+
+**Audio & Transcription:**
+- `Audio/AudioRecorder.swift` — AVAudioEngine recorder (16kHz mono Float32), RMS level metering at 30fps
+- `Transcription/TranscriptionService.swift` — SwiftWhisper wrapper, filters artifacts (`<|...|>`, `[TAGS]`, `(TAGS)`, musical notes)
+- `Transcription/ModelManager.swift` — Downloads ggml-base.en model (~148MB) from HuggingFace on first launch; checks bundle first (release builds), falls back to `~/Library/Application Support/OpenWhisper/Models/`
+
+**Input & Output:**
 - `Hotkey/HotkeyNames.swift` — Default hotkey definitions (Cmd+' for toggle, Escape for cancel)
-- `Transcription/ModelManager.swift` — Downloads ggml-base.en model (~148MB) from HuggingFace on first launch
+- `Paste/PasteService.swift` — Saves clipboard → sets text → simulates CGEvent Cmd+V → restores clipboard after 150ms
+- `HistoryStore.swift` — UserDefaults-backed transcription history (`TranscriptionEntry` model)
+
+**Overlay:**
+- `Overlay/OverlayState.swift` — Phase enum: hidden, recording, transcribing, cancelled, accessibilityRequired
+- `Overlay/OverlayController.swift` — NSPanel management for the floating overlay
+- `Overlay/RecordingOverlayPanel.swift` — NSPanel subclass (floating, non-activating, bottom-center of active screen)
+
+**Views:**
+- `Views/MenuBarMenuView.swift` — Menu bar dropdown; dynamically reads hotkey from KeyboardShortcuts
+- `Views/MainWindowView.swift` — Tabbed interface: Home, Settings, History (`AppTab` enum)
+- `Views/SettingsTabView.swift` — Settings tab in main window (launch at login, model status, hotkey config)
+- `Views/SettingsView.swift` — Legacy settings panel (superseded by SettingsTabView)
+- `Views/HistoryView.swift` — Transcription history with copy/delete actions
+- `Views/RecordingOverlayContent.swift` — SwiftUI overlay content for each phase, `PulsingModifier`
+- `Views/WaveformView.swift` — 24-bar animated waveform visualization
+- `Views/ShortcutRecorder.swift` — Custom recorder that captures Escape and other keys the built-in KeyboardShortcuts.Recorder intercepts
 
 ## Key Nuances
 
@@ -49,7 +83,7 @@ Key files:
 - No `DEVELOPMENT_TEAM` or `CODE_SIGN_STYLE` in project.yml — CI provides these
 - To build locally with a dev cert (persists Accessibility/Microphone permissions across rebuilds):
   ```bash
-  xcodebuild ... CODE_SIGN_IDENTITY="Apple Development" CODE_SIGN_STYLE=Manual
+  xcodebuild ... CODE_SIGN_IDENTITY="Apple Development" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=T2ZTUY8F2X
   ```
 - Ad-hoc signed builds lose granted permissions every rebuild — use a real cert during development
 
@@ -60,8 +94,9 @@ Key files:
 
 ### Sparkle Auto-Updates
 - `SPUStandardUpdaterController` is created in `OpenWhisperApp.swift`
-- `SUPublicEDKey` in project.yml is `TO_BE_GENERATED` — needs one-time `generate_keys` run
+- `SUPublicEDKey` in project.yml contains the hardcoded EdDSA public key
 - Menu bar has "Check for Updates..." item
+- `appcast.xml` in repo root is the generated update feed
 
 ### ShortcutRecorder (Custom)
 - We use a custom `ShortcutRecorder` instead of `KeyboardShortcuts.Recorder` because the built-in one intercepts Escape (used as cancel hotkey)
@@ -80,9 +115,22 @@ Key files:
 - Uses `SMAppService.mainApp` (ServiceManagement framework, macOS 13+)
 - Toggle in Settings reverts on failure
 
+### Model Management
+- Release builds bundle the model in `OpenWhisper/Resources/Models/`
+- `ModelManager` checks `Bundle.main` first, then falls back to downloading to `~/Library/Application Support/OpenWhisper/Models/ggml-base.en.bin`
+- `bin/download_model` script handles downloading; respects `SKIP_MODEL_DOWNLOAD=1` env var (used in CI)
+
 ## CI
 
 - `.github/workflows/build.yml` — CI build on push/PR to main
+- Runs on macOS 15
+- Sets `SKIP_MODEL_DOWNLOAD=1` so the ~148MB model isn't downloaded during CI
+- Uses ad-hoc signing (no certificates needed)
+
+## Scripts
+
+- `bin/create_release <version>` — Full release pipeline: xcodegen → archive → code sign → notarize → DMG → Sparkle sign → appcast.xml → GitHub Release
+- `bin/download_model` — Downloads ggml-base.en.bin from HuggingFace; skips if already present or `SKIP_MODEL_DOWNLOAD=1`
 
 ## Releasing
 
@@ -92,10 +140,14 @@ Releases are created locally via `bin/create_release`:
 bin/create_release 0.2.0
 ```
 
-The script handles: xcodegen → archive → code sign (Developer ID) → notarize → DMG → Sparkle sign → appcast.xml → GitHub Release.
+The script handles: xcodegen → archive → code sign (Developer ID) → notarize → DMG → Sparkle sign → appcast.xml → GitHub Release. It also stores `.app` bundles in `~/.openwhisper-releases/` for delta update generation.
 
 Prerequisites:
 - `Developer ID Application` certificate in keychain
 - Sparkle EdDSA key (`generate_keys` from Sparkle SPM artifact)
 - Notarization credentials stored via `xcrun notarytool store-credentials notarytool`
 - CLI tools: `xcodegen`, `create-dmg`, `gh`
+
+## Testing
+
+No unit tests or integration tests exist in the repository currently.
